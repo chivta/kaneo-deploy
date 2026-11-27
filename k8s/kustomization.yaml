@@ -8,4 +8,7 @@ resources:
   - postgres/service.yaml
   - kaneo/deployment.yaml
   - kaneo/service.yaml
+  - relay/pvc.yaml
+  - relay/deployment.yaml
+  - relay/service.yaml
   - ingress.yaml

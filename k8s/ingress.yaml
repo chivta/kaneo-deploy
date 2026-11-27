@@ -8,6 +8,13 @@ spec:
     - host: kaneo.chivtar.dev
       http:
         paths:
+          - path: /relay
+            pathType: Prefix
+            backend:
+              service:
+                name: relay
+                port:
+                  name: http
           - path: /
             pathType: Prefix
             backend:

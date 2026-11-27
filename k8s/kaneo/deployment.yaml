@@ -20,29 +20,9 @@ spec:
         runAsUser: 1001
         runAsGroup: 1001
         fsGroup: 1001
-      # nginx stays on a read-only root, but the entrypoint rewrites the web assets in place
-      initContainers:
-        - name: copy-web
-          image: ghcr.io/usekaneo/kaneo:2.46.2
-          command: ["sh", "-c", "cp -a /usr/share/nginx/html/. /web/"]
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 500m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          volumeMounts:
-            - name: web
-              mountPath: /web
       containers:
         - name: kaneo
-          image: ghcr.io/usekaneo/kaneo:2.46.2
+          image: ghcr.io/usekaneo/kaneo:2.49.0
           ports:
             - name: http
               containerPort: 5173
@@ -87,24 +67,12 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: web
-              mountPath: /usr/share/nginx/html
-            - name: run
-              mountPath: /run
-            - name: nginx-tmp
-              mountPath: /var/lib/nginx/tmp
-            - name: nginx-log
-              mountPath: /var/log/nginx
+            - name: runtime
+              mountPath: /var/lib/kaneo
             - name: tmp
               mountPath: /tmp
       volumes:
-        - name: web
-          emptyDir: {}
-        - name: run
-          emptyDir: {}
-        - name: nginx-tmp
-          emptyDir: {}
-        - name: nginx-log
+        - name: runtime
           emptyDir: {}
         - name: tmp
           emptyDir: {}

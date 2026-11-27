@@ -49,11 +49,11 @@ spec:
                   name: app-secrets
                   key: REMOTE_WEBHOOK_SECRET
             - name: LOCAL_PROJECT_ID
-              value: REPLACE_LOCAL_PROJECT_ID
+              value: teeyvosnevxq5by54q6owl8r
             - name: REMOTE_PROJECT_ID
-              value: REPLACE_REMOTE_PROJECT_ID
+              value: s8b2drxo5rfrw9u120dzg46z
             - name: REMOTE_KANEO_API_URL
-              value: REPLACE_REMOTE_KANEO_API_URL
+              value: https://kaneo.phonkersbase.com/api
           livenessProbe:
             httpGet:
               path: /health

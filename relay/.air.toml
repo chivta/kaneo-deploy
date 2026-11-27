@@ -1,0 +1,7 @@
+root = "."
+tmp_dir = "/tmp/air"
+
+[build]
+cmd = "go build -o /tmp/air/relay ./cmd/relay"
+bin = "/tmp/air/relay"
+include_ext = ["go"]

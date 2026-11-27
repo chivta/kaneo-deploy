@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"net"
 	"net/http"
 	"os"
 
@@ -37,8 +38,13 @@ func main() {
 	}
 	h := webhook.New(local, remote, st)
 
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("listening on %s", listenAddr)
-	log.Fatal(http.ListenAndServe(listenAddr, h.Routes()))
+	go h.Sync()
+	log.Fatal(http.Serve(listener, h.Routes()))
 }
 
 func env(key, fallback string) string {

@@ -99,6 +99,23 @@ func (s *Store) Get(side Side, id string) (Mapping, bool, error) {
 	return m, err == nil, err
 }
 
+func (s *Store) List() ([]Mapping, error) {
+	rows, err := s.db.Query(`SELECT ` + mappingColumns + ` FROM mappings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Mapping
+	for rows.Next() {
+		var m Mapping
+		if err := rows.Scan(&m.LocalID, &m.RemoteID, &m.Title, &m.Status, &m.Priority, &m.Description, &m.DueDate); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) Put(m Mapping) error {
 	_, err := s.db.Exec(
 		`INSERT OR REPLACE INTO mappings (`+mappingColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,

@@ -8,7 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strings"
+	"sync"
 
 	"github.com/chivta/kaneo-deploy/relay/internal/kaneo"
 	"github.com/chivta/kaneo-deploy/relay/internal/store"
@@ -18,7 +18,6 @@ const (
 	signatureHeader = "X-Kaneo-Signature"
 	maxBodyBytes    = 1 << 20
 	defaultPriority = "no-priority"
-	sourceLinkLabel = "Source: "
 )
 
 type payload struct {
@@ -58,6 +57,7 @@ type Handler struct {
 	local  Endpoint
 	remote Endpoint
 	store  *store.Store
+	mu     sync.Mutex
 }
 
 func New(local, remote Endpoint, s *store.Store) *Handler {
@@ -94,7 +94,10 @@ func (h *Handler) relay(source, target Endpoint) http.HandlerFunc {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if err := h.handle(source, target, &p); err != nil {
+		h.mu.Lock()
+		err = h.handle(source, target, &p)
+		h.mu.Unlock()
+		if err != nil {
 			log.Printf("event %s task %s: %v", p.Event, p.Task.ID, err)
 			http.Error(w, "relay failed", http.StatusBadGateway)
 			return
@@ -127,11 +130,7 @@ func (h *Handler) handle(source, target Endpoint, p *payload) error {
 		if found {
 			return nil
 		}
-		description, hasLink := stripSourceLink(deref(p.Data.Description))
-		if hasLink {
-			return nil
-		}
-		_, err := h.create(source, target, p, description)
+		_, err := h.create(source, target, p, deref(p.Data.Description))
 		return err
 	}
 	if !found {
@@ -155,9 +154,8 @@ func (h *Handler) handle(source, target Endpoint, p *payload) error {
 			return target.Client.UpdateTitle(mirrorID, v)
 		})
 	case "task.description_changed":
-		description, _ := stripSourceLink(deref(p.Data.NewDescription))
-		return h.sync(m, store.FieldDescription, m.Description, description, func(v string) error {
-			return target.Client.UpdateDescription(mirrorID, withSourceLink(v, p.Task.URL))
+		return h.sync(m, store.FieldDescription, m.Description, deref(p.Data.NewDescription), func(v string) error {
+			return target.Client.UpdateDescription(mirrorID, v)
 		})
 	case "task.due_date_changed":
 		return h.sync(m, store.FieldDueDate, m.DueDate, deref(p.Data.NewDueDate), func(v string) error {
@@ -198,7 +196,7 @@ func (h *Handler) create(source, target Endpoint, p *payload, description string
 	status := deref(p.Task.Status)
 	id, err := target.Client.CreateTask(target.ProjectID, kaneo.NewTask{
 		Title:       p.Task.Title,
-		Description: withSourceLink(description, p.Task.URL),
+		Description: description,
 		Priority:    priority,
 		Status:      status,
 	})
@@ -225,26 +223,6 @@ func (h *Handler) delete(source, target Endpoint, p *payload) error {
 		return err
 	}
 	return h.store.Delete(m.LocalID)
-}
-
-func withSourceLink(description, url string) string {
-	link := sourceLinkLabel + url
-	if description == "" {
-		return link
-	}
-	return description + "\n\n" + link
-}
-
-func stripSourceLink(description string) (string, bool) {
-	trimmed := strings.TrimRight(description, " \t\r\n")
-	idx := strings.LastIndex(trimmed, "\n")
-	if !strings.HasPrefix(trimmed[idx+1:], sourceLinkLabel) {
-		return description, false
-	}
-	if idx < 0 {
-		return "", true
-	}
-	return strings.TrimRight(trimmed[:idx], " \t\r\n"), true
 }
 
 func deref(s *string) string {

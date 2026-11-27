@@ -4,13 +4,17 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chivta/kaneo-deploy/relay/internal/kaneo"
 	"github.com/chivta/kaneo-deploy/relay/internal/store"
@@ -79,7 +83,7 @@ func TestRelay(t *testing.T) {
 			body:     event(remoteProject, "task.created", "rem1", "to-do", `{"description":"desc"}`),
 			wantCode: http.StatusOK,
 			wantLocal: []apiCall{
-				{"POST", "/task/lproj", `{"title":"T","description":"desc\n\nSource: http://src/t/rem1","priority":"high","status":"to-do"}`},
+				{"POST", "/task/lproj", `{"title":"T","description":"desc","priority":"high","status":"to-do"}`},
 			},
 			wantMapping: true,
 		},
@@ -89,7 +93,7 @@ func TestRelay(t *testing.T) {
 			body:     event(localProject, "task.created", "loc1", "to-do", `{"description":"desc"}`),
 			wantCode: http.StatusOK,
 			wantRemote: []apiCall{
-				{"POST", "/task/rproj", `{"title":"T","description":"desc\n\nSource: http://src/t/loc1","priority":"high","status":"to-do"}`},
+				{"POST", "/task/rproj", `{"title":"T","description":"desc","priority":"high","status":"to-do"}`},
 			},
 			wantMapping: true,
 		},
@@ -105,7 +109,7 @@ func TestRelay(t *testing.T) {
 			body:     event(remoteProject, "task.status_changed", "rem1", "done", `{"newStatus":"done"}`),
 			wantCode: http.StatusOK,
 			wantLocal: []apiCall{
-				{"POST", "/task/lproj", `{"title":"T","description":"Source: http://src/t/rem1","priority":"high","status":"done"}`},
+				{"POST", "/task/lproj", `{"title":"T","description":"","priority":"high","status":"done"}`},
 			},
 			wantMapping: true,
 		},
@@ -144,32 +148,25 @@ func TestRelay(t *testing.T) {
 			wantMapping: true,
 		},
 		{
-			name:        "description echo with source line is skipped",
+			name:        "description echo is skipped",
 			route:       localRoute,
 			mapping:     &baseMapping,
-			body:        event(localProject, "task.description_changed", "loc1", "to-do", `{"newDescription":"old\n\nSource: http://src/t/rem1"}`),
+			body:        event(localProject, "task.description_changed", "loc1", "to-do", `{"newDescription":"old"}`),
 			wantCode:    http.StatusOK,
 			wantMapping: true,
 		},
 		{
-			name:     "description is synced without source line and re-linked",
+			name:     "description is copied verbatim",
 			route:    remoteRoute,
 			mapping:  &baseMapping,
-			body:     event(remoteProject, "task.description_changed", "rem1", "to-do", `{"newDescription":"new\n\nSource: http://src/t/loc1"}`),
+			body:     event(remoteProject, "task.description_changed", "rem1", "to-do", `{"newDescription":"new"}`),
 			wantCode: http.StatusOK,
 			wantLocal: []apiCall{
-				{"PUT", "/task/description/loc1", `{"description":"new\n\nSource: http://src/t/rem1"}`},
+				{"PUT", "/task/description/loc1", `{"description":"new"}`},
 			},
 			wantMapping: true,
 			wantField:   func(m store.Mapping) string { return m.Description },
 			wantValue:   "new",
-		},
-		{
-			name:        "created echo before mapping is stored",
-			route:       localRoute,
-			body:        event(localProject, "task.created", "loc1", "to-do", `{"description":"desc\n\nSource: http://src/t/rem1"}`),
-			wantCode:    http.StatusOK,
-			wantMapping: false,
 		},
 		{
 			name:        "created with existing mapping is skipped",
@@ -332,5 +329,243 @@ func checkCalls(t *testing.T, side string, got, want []apiCall) {
 		if got[i] != want[i] {
 			t.Errorf("%s call %d = %v, want %v", side, i, got[i], want[i])
 		}
+	}
+}
+
+func TestCreatedEchoWaitsForMapping(t *testing.T) {
+	creating := make(chan struct{})
+	release := make(chan struct{})
+	var remotePosts int32
+	localAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(creating)
+		<-release
+		w.Write([]byte(`{"id":"loc1"}`))
+	}))
+	defer localAPI.Close()
+	remoteAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&remotePosts, 1)
+		w.Write([]byte(`{"id":"rem2"}`))
+	}))
+	defer remoteAPI.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	local := Endpoint{Side: store.Local, Secret: localSecret, ProjectID: localProject, Client: kaneo.New(localAPI.URL, localAPIKey)}
+	remote := Endpoint{Side: store.Remote, Secret: remoteSecret, ProjectID: remoteProject, Client: kaneo.New(remoteAPI.URL, remoteAPIKey)}
+	srv := httptest.NewServer(New(local, remote, st).Routes())
+	defer srv.Close()
+
+	post := func(route, secret, body string) {
+		req, _ := http.NewRequest("POST", srv.URL+route, strings.NewReader(body))
+		req.Header.Set(signatureHeader, sign(secret, body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		resp.Body.Close()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		post(remoteRoute, remoteSecret, event(remoteProject, "task.created", "rem1", "to-do", `{}`))
+	}()
+	<-creating
+	go func() {
+		defer wg.Done()
+		post(localRoute, localSecret, event(localProject, "task.created", "loc1", "to-do", `{}`))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if n := atomic.LoadInt32(&remotePosts); n != 0 {
+		t.Errorf("echo created %d tasks on remote, want 0", n)
+	}
+}
+
+type fakeKaneo struct {
+	calls  []apiCall
+	tasks  []map[string]any
+	nextID string
+}
+
+func (f *fakeKaneo) server(t *testing.T, key string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if r.Header.Get("Authorization") != "Bearer "+key {
+			t.Errorf("wrong bearer auth on %s %s", r.Method, r.URL.Path)
+		}
+		if r.Method == "GET" {
+			todo, archived := []map[string]any{}, []map[string]any{}
+			for _, task := range f.tasks {
+				if task["status"] == "archived" {
+					archived = append(archived, task)
+				} else {
+					todo = append(todo, task)
+				}
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"data":       map[string]any{"columns": []any{map[string]any{"tasks": todo}}, "archivedTasks": archived, "plannedTasks": []any{}},
+				"pagination": map[string]any{"totalPages": 1},
+			})
+			return
+		}
+		f.calls = append(f.calls, apiCall{r.Method, r.URL.Path, string(raw)})
+		w.Write([]byte(`{"id":"` + f.nextID + `"}`))
+	}))
+}
+
+func task(id, title, status, description string) map[string]any {
+	return map[string]any{"id": id, "title": title, "status": status, "priority": "high", "description": description, "dueDate": nil}
+}
+
+func TestStartupSync(t *testing.T) {
+	synced := store.Mapping{LocalID: "loc1", RemoteID: "rem1", Title: "T", Status: "to-do", Priority: "high", Description: "d"}
+
+	tests := []struct {
+		name        string
+		mapping     *store.Mapping
+		local       []map[string]any
+		remote      []map[string]any
+		wantLocal   []apiCall
+		wantRemote  []apiCall
+		wantMapping *store.Mapping
+	}{
+		{
+			name:        "in sync does nothing",
+			mapping:     &synced,
+			local:       []map[string]any{task("loc1", "T", "to-do", "d")},
+			remote:      []map[string]any{task("rem1", "T", "to-do", "d")},
+			wantMapping: &synced,
+		},
+		{
+			name:    "local change goes to remote",
+			mapping: &synced,
+			local:   []map[string]any{task("loc1", "T", "done", "d")},
+			remote:  []map[string]any{task("rem1", "T", "to-do", "d")},
+			wantRemote: []apiCall{
+				{"PUT", "/task/status/rem1", `{"status":"done"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "loc1", RemoteID: "rem1", Title: "T", Status: "done", Priority: "high", Description: "d"},
+		},
+		{
+			name:    "remote change goes to local",
+			mapping: &synced,
+			local:   []map[string]any{task("loc1", "T", "to-do", "d")},
+			remote:  []map[string]any{task("rem1", "T", "to-do", "new")},
+			wantLocal: []apiCall{
+				{"PUT", "/task/description/loc1", `{"description":"new"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "loc1", RemoteID: "rem1", Title: "T", Status: "to-do", Priority: "high", Description: "new"},
+		},
+		{
+			name:    "both changed remote wins",
+			mapping: &synced,
+			local:   []map[string]any{task("loc1", "T", "in-progress", "d")},
+			remote:  []map[string]any{task("rem1", "T", "done", "d")},
+			wantLocal: []apiCall{
+				{"PUT", "/task/status/loc1", `{"status":"done"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "loc1", RemoteID: "rem1", Title: "T", Status: "done", Priority: "high", Description: "d"},
+		},
+		{
+			name:    "gone on remote deletes local",
+			mapping: &synced,
+			local:   []map[string]any{task("loc1", "T", "to-do", "d")},
+			wantLocal: []apiCall{
+				{"DELETE", "/task/loc1", ""},
+			},
+		},
+		{
+			name:    "gone on local deletes remote",
+			mapping: &synced,
+			remote:  []map[string]any{task("rem1", "T", "to-do", "d")},
+			wantRemote: []apiCall{
+				{"DELETE", "/task/rem1", ""},
+			},
+		},
+		{
+			name:  "unmapped local task is created on remote",
+			local: []map[string]any{task("loc1", "T", "to-do", "d")},
+			wantRemote: []apiCall{
+				{"POST", "/task/rproj", `{"title":"T","description":"d","priority":"high","status":"to-do"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "loc1", RemoteID: "new1", Title: "T", Status: "to-do", Priority: "high", Description: "d"},
+		},
+		{
+			name:   "unmapped remote task is created on local",
+			remote: []map[string]any{task("rem1", "T", "to-do", "d")},
+			wantLocal: []apiCall{
+				{"POST", "/task/lproj", `{"title":"T","description":"d","priority":"high","status":"to-do"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "new1", RemoteID: "rem1", Title: "T", Status: "to-do", Priority: "high", Description: "d"},
+		},
+		{
+			name:   "unmapped tasks with same title are linked and remote wins",
+			local:  []map[string]any{task("loc1", "T", "to-do", "old")},
+			remote: []map[string]any{task("rem1", "T", "done", "d")},
+			wantLocal: []apiCall{
+				{"PUT", "/task/status/loc1", `{"status":"done"}`},
+				{"PUT", "/task/description/loc1", `{"description":"d"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "loc1", RemoteID: "rem1", Title: "T", Status: "done", Priority: "high", Description: "d"},
+		},
+		{
+			name:  "archived tasks are included",
+			local: []map[string]any{task("loc1", "T", "archived", "d")},
+			wantRemote: []apiCall{
+				{"POST", "/task/rproj", `{"title":"T","description":"d","priority":"high","status":"archived"}`},
+			},
+			wantMapping: &store.Mapping{LocalID: "loc1", RemoteID: "new1", Title: "T", Status: "archived", Priority: "high", Description: "d"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			localFake := &fakeKaneo{tasks: tt.local, nextID: "new1"}
+			remoteFake := &fakeKaneo{tasks: tt.remote, nextID: "new1"}
+			localAPI := localFake.server(t, localAPIKey)
+			defer localAPI.Close()
+			remoteAPI := remoteFake.server(t, remoteAPIKey)
+			defer remoteAPI.Close()
+
+			st, err := store.Open(filepath.Join(t.TempDir(), "relay.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if tt.mapping != nil {
+				if err := st.Put(*tt.mapping); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			local := Endpoint{Side: store.Local, ProjectID: localProject, Client: kaneo.New(localAPI.URL, localAPIKey)}
+			remote := Endpoint{Side: store.Remote, ProjectID: remoteProject, Client: kaneo.New(remoteAPI.URL, remoteAPIKey)}
+			New(local, remote, st).Sync()
+
+			checkCalls(t, "local", localFake.calls, tt.wantLocal)
+			checkCalls(t, "remote", remoteFake.calls, tt.wantRemote)
+
+			mappings, err := st.List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantMapping == nil {
+				if len(mappings) != 0 {
+					t.Errorf("mappings = %v, want none", mappings)
+				}
+				return
+			}
+			if len(mappings) != 1 || mappings[0] != *tt.wantMapping {
+				t.Errorf("mappings = %v, want [%v]", mappings, *tt.wantMapping)
+			}
+		})
 	}
 }

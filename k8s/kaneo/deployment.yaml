@@ -36,6 +36,8 @@ spec:
               value: "true"
             - name: DISABLE_GUEST_ACCESS
               value: "true"
+            - name: KANEO_ALLOW_PRIVATE_WEBHOOK_DESTINATIONS
+              value: "true"
           startupProbe:
             httpGet:
               path: /api/health

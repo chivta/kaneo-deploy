@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	defaultAPIURL = "http://kaneo:5173/api"
-	defaultDBPath = "/app/data/relay.db"
-	listenAddr    = ":8080"
+	defaultLocalAPIURL = "http://kaneo:5173/api"
+	defaultDBPath      = "/app/data/relay.db"
+	listenAddr         = ":8080"
 )
 
 func main() {
@@ -23,8 +23,19 @@ func main() {
 	}
 	defer st.Close()
 
-	client := kaneo.New(env("KANEO_API_URL", defaultAPIURL), os.Getenv("KANEO_API_KEY"))
-	h := webhook.New(os.Getenv("WEBHOOK_SECRET"), client, st)
+	local := webhook.Endpoint{
+		Side:      store.Local,
+		Secret:    os.Getenv("LOCAL_WEBHOOK_SECRET"),
+		ProjectID: os.Getenv("LOCAL_PROJECT_ID"),
+		Client:    kaneo.New(env("LOCAL_KANEO_API_URL", defaultLocalAPIURL), os.Getenv("LOCAL_KANEO_API_KEY")),
+	}
+	remote := webhook.Endpoint{
+		Side:      store.Remote,
+		Secret:    os.Getenv("REMOTE_WEBHOOK_SECRET"),
+		ProjectID: os.Getenv("REMOTE_PROJECT_ID"),
+		Client:    kaneo.New(os.Getenv("REMOTE_KANEO_API_URL"), os.Getenv("REMOTE_KANEO_API_KEY")),
+	}
+	h := webhook.New(local, remote, st)
 
 	log.Printf("listening on %s", listenAddr)
 	log.Fatal(http.ListenAndServe(listenAddr, h.Routes()))

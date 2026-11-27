@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/chivta/kaneo-deploy/relay/internal/kaneo"
 	"github.com/chivta/kaneo-deploy/relay/internal/store"
@@ -29,6 +30,9 @@ type payload struct {
 		Priority *string `json:"priority"`
 		URL      string  `json:"url"`
 	} `json:"task"`
+	Project struct {
+		ID string `json:"id"`
+	} `json:"project"`
 	Actor struct {
 		Name *string `json:"name"`
 	} `json:"actor"`
@@ -43,14 +47,21 @@ type payload struct {
 	} `json:"data"`
 }
 
+type Endpoint struct {
+	Side      store.Side
+	Secret    string
+	ProjectID string
+	Client    *kaneo.Client
+}
+
 type Handler struct {
-	secret string
-	kaneo  *kaneo.Client
+	local  Endpoint
+	remote Endpoint
 	store  *store.Store
 }
 
-func New(secret string, k *kaneo.Client, s *store.Store) *Handler {
-	return &Handler{secret: secret, kaneo: k, store: s}
+func New(local, remote Endpoint, s *store.Store) *Handler {
+	return &Handler{local: local, remote: remote, store: s}
 }
 
 func (h *Handler) Routes() http.Handler {
@@ -58,110 +69,162 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("POST /relay/{projectID}", h.relay)
+	mux.HandleFunc("POST /relay/remote", h.relay(h.remote, h.local))
+	mux.HandleFunc("POST /relay/local", h.relay(h.local, h.remote))
 	return mux
 }
 
-func (h *Handler) relay(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
-		http.Error(w, "bad body", http.StatusBadRequest)
-		return
+func (h *Handler) relay(source, target Endpoint) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		if err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		if !validSignature(source.Secret, body, r.Header.Get(signatureHeader)) {
+			http.Error(w, "bad signature", http.StatusUnauthorized)
+			return
+		}
+		var p payload
+		if err := json.Unmarshal(body, &p); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if p.Project.ID != source.ProjectID {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if err := h.handle(source, target, &p); err != nil {
+			log.Printf("event %s task %s: %v", p.Event, p.Task.ID, err)
+			http.Error(w, "relay failed", http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
 	}
-	if !h.validSignature(body, r.Header.Get(signatureHeader)) {
-		http.Error(w, "bad signature", http.StatusUnauthorized)
-		return
-	}
-	var p payload
-	if err := json.Unmarshal(body, &p); err != nil {
-		http.Error(w, "bad json", http.StatusBadRequest)
-		return
-	}
-	if err := h.handle(r.PathValue("projectID"), &p); err != nil {
-		log.Printf("event %s task %s: %v", p.Event, p.Task.ID, err)
-		http.Error(w, "relay failed", http.StatusBadGateway)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) validSignature(body []byte, signature string) bool {
-	mac := hmac.New(sha256.New, []byte(h.secret))
+func validSignature(secret string, body []byte, signature string) bool {
+	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
 	return hmac.Equal([]byte(hex.EncodeToString(mac.Sum(nil))), []byte(signature))
 }
 
-func (h *Handler) handle(projectID string, p *payload) error {
+func (h *Handler) handle(source, target Endpoint, p *payload) error {
 	switch p.Event {
 	case "task.deleted":
-		return h.delete(p)
+		return h.delete(source, target, p)
 	case "task.created", "task.status_changed", "task.priority_changed", "task.title_changed",
 		"task.description_changed", "task.due_date_changed", "task.comment_created":
 	default:
 		return nil
 	}
 
-	mirrorID, found, err := h.store.Get(p.Task.ID)
+	m, found, err := h.store.Get(source.Side, p.Task.ID)
 	if err != nil {
 		return err
 	}
-	if !found {
-		description := ""
-		if p.Event == "task.created" && p.Data.Description != nil {
-			description = *p.Data.Description
-		}
-		if mirrorID, err = h.create(projectID, p, description); err != nil {
-			return err
-		}
-		if p.Event == "task.created" {
+	if p.Event == "task.created" {
+		if found {
 			return nil
 		}
-	} else if p.Event == "task.created" {
-		return nil
+		description, hasLink := stripSourceLink(deref(p.Data.Description))
+		if hasLink {
+			return nil
+		}
+		_, err := h.create(source, target, p, description)
+		return err
+	}
+	if !found {
+		if m, err = h.create(source, target, p, ""); err != nil {
+			return err
+		}
 	}
 
+	mirrorID := m.ID(target.Side)
 	switch p.Event {
 	case "task.status_changed":
-		return h.kaneo.UpdateStatus(mirrorID, p.Data.NewStatus)
+		return h.sync(m, store.FieldStatus, m.Status, p.Data.NewStatus, func(v string) error {
+			return target.Client.UpdateStatus(mirrorID, v)
+		})
 	case "task.priority_changed":
-		return h.kaneo.UpdatePriority(mirrorID, p.Data.NewPriority)
+		return h.sync(m, store.FieldPriority, m.Priority, p.Data.NewPriority, func(v string) error {
+			return target.Client.UpdatePriority(mirrorID, v)
+		})
 	case "task.title_changed":
-		return h.kaneo.UpdateTitle(mirrorID, p.Data.NewTitle)
+		return h.sync(m, store.FieldTitle, m.Title, p.Data.NewTitle, func(v string) error {
+			return target.Client.UpdateTitle(mirrorID, v)
+		})
 	case "task.description_changed":
-		return h.kaneo.UpdateDescription(mirrorID, withSourceLink(deref(p.Data.NewDescription), p.Task.URL))
+		description, _ := stripSourceLink(deref(p.Data.NewDescription))
+		return h.sync(m, store.FieldDescription, m.Description, description, func(v string) error {
+			return target.Client.UpdateDescription(mirrorID, withSourceLink(v, p.Task.URL))
+		})
 	case "task.due_date_changed":
-		return h.kaneo.UpdateDueDate(mirrorID, deref(p.Data.NewDueDate))
+		return h.sync(m, store.FieldDueDate, m.DueDate, deref(p.Data.NewDueDate), func(v string) error {
+			return target.Client.UpdateDueDate(mirrorID, v)
+		})
 	default:
-		return h.kaneo.CreateComment(mirrorID, deref(p.Actor.Name)+": "+p.Data.Comment)
+		return h.comment(m, target, p)
 	}
 }
 
-func (h *Handler) create(projectID string, p *payload, description string) (string, error) {
+func (h *Handler) sync(m store.Mapping, field store.Field, stored, value string, apply func(string) error) error {
+	if value == stored {
+		return nil
+	}
+	if err := apply(value); err != nil {
+		return err
+	}
+	return h.store.SetField(m.LocalID, field, value)
+}
+
+func (h *Handler) comment(m store.Mapping, target Endpoint, p *payload) error {
+	echo, err := h.store.ConsumeComment(m.LocalID, p.Data.Comment)
+	if err != nil || echo {
+		return err
+	}
+	content := deref(p.Actor.Name) + ": " + p.Data.Comment
+	if err := h.store.AddComment(m.LocalID, content); err != nil {
+		return err
+	}
+	return target.Client.CreateComment(m.ID(target.Side), content)
+}
+
+func (h *Handler) create(source, target Endpoint, p *payload, description string) (store.Mapping, error) {
 	priority := defaultPriority
 	if p.Task.Priority != nil {
 		priority = *p.Task.Priority
 	}
-	id, err := h.kaneo.CreateTask(projectID, kaneo.NewTask{
+	status := deref(p.Task.Status)
+	id, err := target.Client.CreateTask(target.ProjectID, kaneo.NewTask{
 		Title:       p.Task.Title,
 		Description: withSourceLink(description, p.Task.URL),
 		Priority:    priority,
-		Status:      deref(p.Task.Status),
+		Status:      status,
 	})
 	if err != nil {
-		return "", err
+		return store.Mapping{}, err
 	}
-	return id, h.store.Put(p.Task.ID, id)
+	m := store.Mapping{
+		Title:       p.Task.Title,
+		Status:      status,
+		Priority:    priority,
+		Description: description,
+	}
+	m.SetID(source.Side, p.Task.ID)
+	m.SetID(target.Side, id)
+	return m, h.store.Put(m)
 }
 
-func (h *Handler) delete(p *payload) error {
-	mirrorID, found, err := h.store.Get(p.Task.ID)
+func (h *Handler) delete(source, target Endpoint, p *payload) error {
+	m, found, err := h.store.Get(source.Side, p.Task.ID)
 	if err != nil || !found {
 		return err
 	}
-	if err := h.kaneo.DeleteTask(mirrorID); err != nil {
+	if err := target.Client.DeleteTask(m.ID(target.Side)); err != nil {
 		return err
 	}
-	return h.store.Delete(p.Task.ID)
+	return h.store.Delete(m.LocalID)
 }
 
 func withSourceLink(description, url string) string {
@@ -170,6 +233,18 @@ func withSourceLink(description, url string) string {
 		return link
 	}
 	return description + "\n\n" + link
+}
+
+func stripSourceLink(description string) (string, bool) {
+	trimmed := strings.TrimRight(description, " \t\r\n")
+	idx := strings.LastIndex(trimmed, "\n")
+	if !strings.HasPrefix(trimmed[idx+1:], sourceLinkLabel) {
+		return description, false
+	}
+	if idx < 0 {
+		return "", true
+	}
+	return strings.TrimRight(trimmed[:idx], " \t\r\n"), true
 }
 
 func deref(s *string) string {

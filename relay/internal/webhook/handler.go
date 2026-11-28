@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"sync"
 
 	"github.com/chivta/kaneo-deploy/relay/internal/kaneo"
@@ -176,12 +177,15 @@ func (h *Handler) sync(m store.Mapping, field store.Field, stored, value string,
 	return h.store.SetField(m.LocalID, field, value)
 }
 
+var kaneoCommentWrapper = regexp.MustCompile(`^\*\*.*?\*\* commented:\n> `)
+
 func (h *Handler) comment(m store.Mapping, target Endpoint, p *payload) error {
-	echo, err := h.store.ConsumeComment(m.LocalID, p.Data.Comment)
+	text := kaneoCommentWrapper.ReplaceAllString(p.Data.Comment, "")
+	echo, err := h.store.ConsumeComment(m.LocalID, text)
 	if err != nil || echo {
 		return err
 	}
-	content := deref(p.Actor.Name) + ": " + p.Data.Comment
+	content := deref(p.Actor.Name) + ": " + text
 	if err := h.store.AddComment(m.LocalID, content); err != nil {
 		return err
 	}

@@ -180,7 +180,7 @@ func TestRelay(t *testing.T) {
 			name:     "comment is relayed and recorded",
 			route:    remoteRoute,
 			mapping:  &baseMapping,
-			body:     event(remoteProject, "task.comment_created", "rem1", "to-do", `{"comment":"hi"}`),
+			body:     event(remoteProject, "task.comment_created", "rem1", "to-do", `{"comment":"**Ann** commented:\n> hi"}`),
 			wantCode: http.StatusOK,
 			wantLocal: []apiCall{
 				{"POST", "/comment/loc1", `{"content":"Ann: hi"}`},
@@ -192,7 +192,7 @@ func TestRelay(t *testing.T) {
 			route:       localRoute,
 			mapping:     &baseMapping,
 			comments:    []string{"Ann: hi"},
-			body:        event(localProject, "task.comment_created", "loc1", "to-do", `{"comment":"Ann: hi"}`),
+			body:        event(localProject, "task.comment_created", "loc1", "to-do", `{"comment":"**Bot** commented:\n> Ann: hi"}`),
 			wantCode:    http.StatusOK,
 			wantMapping: true,
 		},

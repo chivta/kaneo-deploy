@@ -23,7 +23,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: relay
-          image: ghcr.io/chivta/kaneo-deploy/relay:a50409dcd7468e6e0809e53839d3797009bd21b8
+          image: ghcr.io/chivta/kaneo-deploy/relay:5cd84f53bd815ac8a264e4ea68b26e47c31c3ad7
           ports:
             - name: http
               containerPort: 8080

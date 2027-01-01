@@ -15,6 +15,17 @@ spec:
     spec:
       # Service-link env vars (KANEO_PORT=tcp://...) collide with the app's KANEO_* settings
       enableServiceLinks: false
+      # The node's inherited "example.com" search domain returns empty answers, which makes musl fail every external lookup
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: ["10.43.0.10"]
+        searches:
+          - kaneo.svc.cluster.local
+          - svc.cluster.local
+          - cluster.local
+        options:
+          - name: ndots
+            value: "5"
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001

@@ -38,6 +38,10 @@ spec:
               value: "true"
             - name: KANEO_ALLOW_PRIVATE_WEBHOOK_DESTINATIONS
               value: "true"
+            - name: S3_ENDPOINT
+              value: https://kaneo-files.chivtar.dev
+            - name: S3_BUCKET
+              value: kaneo-uploads
           startupProbe:
             httpGet:
               path: /api/health

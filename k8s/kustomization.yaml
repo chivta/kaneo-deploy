@@ -6,6 +6,8 @@ resources:
   - secrets.enc.yaml
   - postgres/statefulset.yaml
   - postgres/service.yaml
+  - minio/statefulset.yaml
+  - minio/service.yaml
   - kaneo/deployment.yaml
   - kaneo/service.yaml
   - relay/pvc.yaml

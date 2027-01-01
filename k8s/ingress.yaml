@@ -22,3 +22,13 @@ spec:
                 name: kaneo
                 port:
                   name: http
+    - host: kaneo-files.chivtar.dev
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: minio
+                port:
+                  name: http
